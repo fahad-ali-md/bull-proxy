@@ -80,8 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     println!("Bull Proxy dashboard and API on http://{}\nkeys: {}/api.key and admin.key", listener.local_addr()?, dir.display());
-    axum::serve(listener, api::router(Arc::new(api::App::new(db, api_key, admin_key))))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    let app = Arc::new(api::App::new(db, api_key, admin_key));
+    axum::serve(listener, api::router(app.clone())).with_graceful_shutdown(shutdown()).await?;
+    app.mcp.close();
     Ok(())
 }

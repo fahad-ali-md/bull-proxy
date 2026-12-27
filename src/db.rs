@@ -17,6 +17,8 @@ pub struct Extra {
     pub error: Option<String>,
     /// Not the first choice of the route.
     pub fallback: bool,
+    /// USD, when the provider publishes a price.
+    pub cost: Option<f64>,
 }
 
 pub struct Account {
@@ -31,6 +33,7 @@ CREATE TABLE IF NOT EXISTS providers(id TEXT PRIMARY KEY, format TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS combos(name TEXT PRIMARY KEY, models TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, messages TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS mcp(name TEXT PRIMARY KEY, config TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL DEFAULT (unixepoch()), provider TEXT, model TEXT, connection_id INTEGER, input_tokens INTEGER, output_tokens INTEGER, status TEXT);
 ";
 
@@ -39,7 +42,7 @@ type R<T> = rusqlite::Result<T>;
 /// Columns added after the first release; `CREATE TABLE IF NOT EXISTS` leaves old tables as they are.
 fn migrate(c: &Connection) -> R<()> {
     let have: Vec<String> = c.prepare("SELECT name FROM pragma_table_info('usage')")?.query_map([], |r| r.get(0))?.collect::<R<_>>()?;
-    for (name, kind) in [("latency_ms", "INTEGER"), ("error", "TEXT"), ("fallback", "INTEGER")] {
+    for (name, kind) in [("latency_ms", "INTEGER"), ("error", "TEXT"), ("fallback", "INTEGER"), ("cost", "REAL")] {
         if !have.iter().any(|h| h == name) {
             c.execute(&format!("ALTER TABLE usage ADD COLUMN {name} {kind}"), [])?;
         }
@@ -57,6 +60,28 @@ impl Db {
 
     fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `(name, config, enabled)` for every MCP server.
+    pub fn mcp_servers(&self) -> R<Vec<(String, crate::mcp::Config, bool)>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT name,config,enabled FROM mcp ORDER BY name")?;
+        let rows = s.query_map([], |r| Ok((r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(), r.get(2)?)))?;
+        rows.collect()
+    }
+
+    pub fn put_mcp(&self, name: &str, config: &crate::mcp::Config) -> R<()> {
+        let json = serde_json::to_string(config).unwrap_or_default();
+        self.c().execute("INSERT INTO mcp(name,config) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET config=?2, enabled=1", [name, &json])?;
+        Ok(())
+    }
+
+    pub fn enable_mcp(&self, name: &str, enabled: bool) -> R<bool> {
+        Ok(self.c().execute("UPDATE mcp SET enabled=?2 WHERE name=?1", params![name, enabled])? > 0)
+    }
+
+    pub fn delete_mcp(&self, name: &str) -> R<bool> {
+        Ok(self.c().execute("DELETE FROM mcp WHERE name=?1", [name])? > 0)
     }
 
     pub fn settings(&self) -> crate::savers::Settings {
@@ -196,12 +221,23 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub fn record(&self, provider: &str, model: &str, conn: i64, input: u64, output: u64, status: &str, extra: Extra) {
         let r = self.c().execute(
-            "INSERT INTO usage(provider,model,connection_id,input_tokens,output_tokens,status,latency_ms,error,fallback) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![provider, model, conn, input as i64, output as i64, status, extra.latency_ms as i64, extra.error, extra.fallback],
+            "INSERT INTO usage(provider,model,connection_id,input_tokens,output_tokens,status,latency_ms,error,fallback,cost) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![provider, model, conn, input as i64, output as i64, status, extra.latency_ms as i64, extra.error, extra.fallback, extra.cost],
         );
         if let Err(e) = r {
             eprintln!("usage write failed: {e}");
         }
+    }
+
+    /// USD spent since midnight UTC, and how many successful calls had no price.
+    pub fn spend_today(&self) -> (f64, u64) {
+        self.c()
+            .query_row(
+                "SELECT COALESCE(SUM(cost),0), COALESCE(SUM(cost IS NULL),0) FROM usage WHERE status='ok' AND ts >= unixepoch()/86400*86400",
+                [],
+                |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .unwrap_or_default()
     }
 
     /// Upstream requests and tokens used since midnight UTC.
@@ -213,6 +249,13 @@ impl Db {
         )
     }
 
+    /// Average latency by `provider/model` over the latest successful calls.
+    pub fn latencies(&self) -> R<std::collections::HashMap<String, u64>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT provider || '/' || model, CAST(AVG(latency_ms) AS INTEGER) FROM (SELECT provider,model,latency_ms FROM usage WHERE status='ok' AND latency_ms IS NOT NULL ORDER BY id DESC LIMIT 500) GROUP BY 1")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
+        rows.collect()
+    }
     pub fn usage_recent(&self) -> R<Value> {
         let c = self.c();
         let mut s = c.prepare("SELECT ts,provider,model,status,input_tokens,output_tokens,latency_ms,error,fallback FROM usage ORDER BY id DESC LIMIT 500")?;

@@ -39,6 +39,29 @@ pub struct Settings {
     /// Reuse the reply of an identical non-streaming request.
     pub cache: bool,
     pub cache_ttl_secs: u64,
+    /// Order in which a route's candidates are tried. See `auto::STRATEGIES`.
+    pub strategy: String,
+    pub weights: String,
+    /// Lets the `auto` routes use paid models.
+    pub auto_paid: bool,
+    /// USD per UTC day; 0 is off. Calls with no known price are not counted.
+    pub daily_usd_limit: f64,
+    /// off | mask | block. Applies to requests, not replies.
+    pub guard: String,
+    pub guard_secrets: bool,
+    pub guard_emails: bool,
+    pub guard_cards: bool,
+    /// One word or phrase per line.
+    pub guard_words: String,
+    /// Summarise old turns of long chats. Costs one extra call.
+    pub summary: bool,
+    /// Empty means `auto`.
+    pub summary_model: String,
+    pub summary_after_tokens: u64,
+    pub semantic_cache: bool,
+    /// `provider/model` of an embeddings model.
+    pub semantic_model: String,
+    pub semantic_threshold: f64,
 }
 
 impl Default for Settings {
@@ -62,6 +85,21 @@ impl Default for Settings {
             daily_token_limit: 0,
             cache: false,
             cache_ttl_secs: 600,
+            strategy: "priority".into(),
+            weights: String::new(),
+            auto_paid: false,
+            daily_usd_limit: 0.0,
+            guard: "off".into(),
+            guard_secrets: true,
+            guard_emails: true,
+            guard_cards: true,
+            guard_words: String::new(),
+            summary: false,
+            summary_model: String::new(),
+            summary_after_tokens: 8000,
+            semantic_cache: false,
+            semantic_model: String::new(),
+            semantic_threshold: 0.95,
         }
     }
 }
@@ -81,6 +119,27 @@ impl Settings {
         }
         if !["always", "stream", "off"].contains(&self.hedge.as_str()) {
             return Err("hedge must be always, stream or off");
+        }
+        if !crate::auto::STRATEGIES.contains(&self.strategy.as_str()) {
+            return Err("unknown routing strategy");
+        }
+        if crate::auto::weights(&self.weights).is_none() {
+            return Err("weights must look like provider=2, other=1");
+        }
+        if !(0.0..=100_000.0).contains(&self.daily_usd_limit) {
+            return Err("the daily budget must be between 0 and 100000 USD");
+        }
+        if !["off", "mask", "block"].contains(&self.guard.as_str()) {
+            return Err("guardrails must be off, mask or block");
+        }
+        if self.summary_after_tokens < 500 {
+            return Err("summaries must start at 500 tokens or more");
+        }
+        if self.semantic_cache && !self.semantic_model.contains('/') {
+            return Err("the semantic cache needs an embeddings model as provider/model");
+        }
+        if !(0.8..=1.0).contains(&self.semantic_threshold) {
+            return Err("the similarity threshold must be between 0.8 and 1");
         }
         Ok(())
     }

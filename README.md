@@ -6,13 +6,17 @@
 
 ## Features
 
-- **`auto` model**: routes across ready free models and falls back by itself
+- **`auto` models**: `auto`, `auto/fast`, `auto/cheap`, `auto/coding`, `auto/smart`, `auto/offline`
+- **Routing order**: priority, round-robin, sticky, weighted, least busy, lowest latency or cheapest
+- **MCP gateway**: one `/mcp` endpoint in front of several MCP servers
 - **Works with your tools**: OpenAI, Claude and Responses (Codex) APIs
 - **66 built-in providers**, plus your own URLs. OpenAI, Claude and Gemini upstreams are translated both ways
 - **Resilient**: several keys per provider, cooldowns, hedged requests, health probes
 - **Shared memory**: send `x-session-id` and any model can continue the conversation
 - **Token savers**: shortens tool output (git, tests, builds, search results) before it reaches the model
-- **Live map**, request log, usage and cost, daily limits, response cache, key test, config export and import
+- **Guardrails**: mask or block secrets, emails, card numbers and your own words in requests
+- **Long chats**: summarise old turns; **semantic cache** for reworded single questions
+- **Live map**, request log, usage and cost, daily limits and USD budget, response cache, key test, config export and import
 - **Small**: about 6 MB binary, about 8 MiB memory in a container after a chat
 
 ## Quick start
@@ -70,13 +74,37 @@ Pollinations (anonymous, rate limited), free Kilo Gateway models, and a local Ol
 | `POST /v1/messages/count_tokens` | estimate (characters / 4) |
 | `POST /v1/responses` | Codex. Hosted tools are dropped, `previous_response_id` is rejected |
 | `POST /v1/embeddings`, `GET /v1/models` | OpenAI |
+| `POST /mcp` | MCP gateway, gateway key |
 | `GET /health` | no key needed |
 
 ## How routing works
 
 Candidates are tried in order. If there is no reply in 5 s, the next one is also called and the first answer wins (a slow request can be billed twice; hedging can be turned off in Settings). Streaming calls get 20 s to send a first event. After a cooldown, a single request probes the key again. A 429 is never retried early.
 
-For your own order (for example paid first, free as backup), create a route with `POST /admin/combos` and `{"name":"smart","models":["provider/model", "..."]}`.
+**Settings** picks the order. `auto` routes use free models unless you allow paid ones.
+
+For your own list (for example paid first, free as backup), create a route with `POST /admin/combos` and `{"name":"smart","models":["provider/model", "..."]}`.
+
+## Optional checks and caches
+
+All are off until you turn them on in **Settings**.
+
+- **Guardrails** check requests, including tool results, before they are stored or sent. Replies and MCP traffic are not filtered.
+- **Summaries** send old turns as a summary and keep the originals in SQLite. Writing one is an extra, billed request.
+- **Semantic cache** needs an embeddings model from one of your providers. Each question is sent to it.
+- **USD budget** counts only requests with a known price.
+
+## MCP gateway
+
+Add servers in **Settings**, then point your MCP client at `http://127.0.0.1:20128/mcp` with the gateway key. Tools are named `server__tool`.
+
+```sh
+claude mcp add --transport http bull http://127.0.0.1:20128/mcp --header "Authorization: Bearer $(cat ~/.bullproxy/api.key)"
+```
+
+- Only tools are passed through, not resources or prompts. The `x-mcp-header` extension is not supported.
+- Command (stdio) servers run programs with your user account. Add only programs you trust. They do not receive your provider keys.
+- The Docker image has no Node or shell, so use HTTP servers there.
 
 ## Token savers
 
