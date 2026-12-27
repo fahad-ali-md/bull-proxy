@@ -1,0 +1,29 @@
+services:
+  bullproxy:
+    build: .
+    image: bullproxy:latest
+    restart: unless-stopped
+    ports:
+      # Host loopback only. BULLPROXY_PORT changes the host side.
+      - "127.0.0.1:${BULLPROXY_PORT:-20128}:20128"
+    volumes:
+      - bullproxy-data:/data
+    # Lets custom providers and Headroom reach servers on the host machine.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  bullproxy-data:

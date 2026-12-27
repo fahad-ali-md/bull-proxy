@@ -1,0 +1,5 @@
+target/
+web/node_modules/
+*.sqlite*
+*.key
+.DS_Store

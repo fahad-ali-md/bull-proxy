@@ -1,0 +1,113 @@
+# Bull Proxy
+
+**One local endpoint for many LLM providers.** A small router written in Rust with a built-in dashboard: automatic fallback, free-model routing, shared chat memory and token savers. Inspired by [9router](https://github.com/decolua/9router).
+
+![Live map: which provider is answering right now](docs/live.png)
+
+## Features
+
+- **`auto` model**: routes across ready free models and falls back by itself
+- **Works with your tools**: OpenAI, Claude and Responses (Codex) APIs
+- **66 built-in providers**, plus your own URLs. OpenAI, Claude and Gemini upstreams are translated both ways
+- **Resilient**: several keys per provider, cooldowns, hedged requests, health probes
+- **Shared memory**: send `x-session-id` and any model can continue the conversation
+- **Token savers**: shortens tool output (git, tests, builds, search results) before it reaches the model
+- **Live map**, request log, usage and cost, daily limits, response cache, key test, config export and import
+- **Small**: about 6 MB binary, about 8 MiB memory in a container after a chat
+
+## Quick start
+
+### Docker
+
+```sh
+git clone https://github.com/fahad-ali-md/bull-proxy.git
+cd bull-proxy
+docker compose up -d --build
+docker compose exec bullproxy bullproxy keys   # shows both keys
+```
+
+### From source (Rust, macOS or Linux)
+
+```sh
+cargo run --release
+```
+
+Keys are created in `~/.bullproxy/` on first run.
+
+Open <http://127.0.0.1:20128> and sign in with the **admin key**. Point your client at the proxy with the **gateway key**:
+
+| Setting  | Value |
+|----------|-------|
+| Base URL | `http://127.0.0.1:20128/v1` |
+| API key  | gateway key (`api.key`) |
+| Model    | `auto`, or `provider/model` |
+
+```sh
+curl http://127.0.0.1:20128/v1/chat/completions \
+  -H "authorization: Bearer $(cat ~/.bullproxy/api.key)" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+The dashboard's **Connect** page has ready snippets for Claude Code, Codex, Cursor and Cline.
+
+## Providers without a key
+
+Pollinations (anonymous, rate limited), free Kilo Gateway models, and a local Ollama or LM Studio. Add your own keys on the **Providers** page for the rest. Many built-in providers have only been checked for a reachable endpoint, not with a real key.
+
+> **Privacy:** `auto` can send your prompt to third-party free providers. Pick a specific `provider/model` for private work.
+
+## Endpoints
+
+| Endpoint | Notes |
+|----------|-------|
+| `POST /v1/chat/completions` | OpenAI |
+| `POST /v1/messages` | Claude |
+| `POST /v1/messages/count_tokens` | estimate (characters / 4) |
+| `POST /v1/responses` | Codex. Hosted tools are dropped, `previous_response_id` is rejected |
+| `POST /v1/embeddings`, `GET /v1/models` | OpenAI |
+| `GET /health` | no key needed |
+
+## How routing works
+
+Candidates are tried in order. If there is no reply in 5 s, the next one is also called and the first answer wins (a slow request can be billed twice; hedging can be turned off in Settings). Streaming calls get 20 s to send a first event. After a cooldown, a single request probes the key again. A 429 is never retried early.
+
+For your own order (for example paid first, free as backup), create a route with `POST /admin/combos` and `{"name":"smart","models":["provider/model", "..."]}`.
+
+## Token savers
+
+- **RTK** (on by default): compresses tool output. Shared memory keeps the original text.
+- **Caveman, ponytail, custom prompt** (off): add instructions. Input grows, so you save only if replies get shorter.
+- **Headroom** (off): calls a Headroom server you run. Fails open.
+- Skip for one request with `x-token-saver: off`.
+
+## Configuration
+
+| Variable | Default |
+|----------|---------|
+| `PORT` | `20128` |
+| `HOST` | `127.0.0.1` |
+| `BULLPROXY_DATA` | `~/.bullproxy` |
+| `BULLPROXY_PORT` | `20128` (Docker Compose, host side) |
+
+macOS autostart: see `deploy/com.bullproxy.plist`.
+
+## Security
+
+- Listens on localhost only by default. Do not expose it to a network without TLS in front.
+- Provider keys are stored **unencrypted** in the local SQLite file, readable by your user only.
+- Left out on purpose: client impersonation, cookie-based web providers, borrowed OAuth logins and MITM.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cd web && npm install && npm run build   # then rebuild with cargo
+```
+
+`web/dist` is compiled into the binary, so Node is needed only to change the dashboard.
+
+## License
+
+[MIT](LICENSE). Third-party code and logos: [THIRD_PARTY.md](THIRD_PARTY.md).
