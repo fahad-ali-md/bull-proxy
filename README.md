@@ -26,6 +26,10 @@ docker compose up -d --build
 docker compose exec bullproxy bullproxy keys   # shows both keys
 ```
 
+- Port 20128 already in use (for example by a source build)? Start with `BULLPROXY_PORT=20129 docker compose up -d` and use that port below.
+- The `keys` command prints both keys. Docker keeps them in its own volume, not in `~/.bullproxy/`: paste the gateway key wherever an example reads `~/.bullproxy/api.key`.
+- The built-in Ollama and LM Studio entries point at `localhost`, which is the container itself. For servers on your machine, add a custom provider using `http://host.docker.internal:11434/v1/chat/completions` (Ollama) or port `1234` (LM Studio).
+
 ### From source (Rust, macOS or Linux)
 
 ```sh
