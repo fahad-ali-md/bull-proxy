@@ -57,6 +57,11 @@ fn mock(seen: Seen) -> Router {
                 }
             }
         }))
+        .route("/oa/embeddings", post(|Json(body): Json<Value>| async move {
+            let text = body["input"].as_str().unwrap_or_default();
+            let vector = if text.contains("capital") { [1.0, 0.0] } else { [0.0, 1.0] };
+            Json(json!({"data":[{"embedding": vector}],"usage":{"prompt_tokens":1}}))
+        }))
         .route("/cl/messages", post(move |h: HeaderMap, Json(body): Json<Value>| {
             let seen = b.clone();
             async move {
@@ -527,4 +532,239 @@ async fn live_shows_calls_in_flight_then_clears() {
         assert_eq!(after["active"], json!({}));
         assert_eq!(after["recent"][0]["status"], "ok");
     }
+}
+
+async fn put_settings(gw: &Gw, patch: Value) -> u16 {
+    let url = format!("{}/admin/settings", gw.url);
+    let got: Value = gw.http.get(&url).bearer_auth("adm").send().await.unwrap().json().await.unwrap();
+    let mut s = got["settings"].clone();
+    for (k, v) in patch.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    gw.http.put(&url).bearer_auth("adm").json(&s).send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn guardrails_mask_and_block_even_on_passthrough() {
+    let gw = Gw::new().await;
+    gw.key("oa", "good").await;
+    gw.key("cl", "good").await;
+    let secret = "sk-abcdefghijklmnopqrstuvwx";
+    let msg = json!([{"role":"user","content":format!("key {secret} mail a@b.co card 4111 1111 1111 1111")}]);
+    assert_eq!(put_settings(&gw, json!({"guard":"mask"})).await, 200);
+    // Same client and provider format: the raw body is forwarded, so it has to be the masked one.
+    assert_eq!(gw.call("/v1/chat/completions", "", json!({"model":"oa/m","messages":msg})).await.0, 200);
+    assert_eq!(gw.call("/v1/messages", "", json!({"model":"cl/m","max_tokens":10,"messages":msg})).await.0, 200);
+    for seen in gw.seen.lock().unwrap().iter() {
+        let sent = seen.2.to_string();
+        assert!(!sent.contains(secret) && !sent.contains("a@b.co") && !sent.contains("4111"), "{sent}");
+        assert!(sent.contains("[SECRET]") && sent.contains("[EMAIL]") && sent.contains("[CARD]"), "{sent}");
+    }
+    let before = gw.seen.lock().unwrap().len();
+    assert_eq!(put_settings(&gw, json!({"guard":"block"})).await, 200);
+    assert_eq!(gw.call("/v1/chat/completions", "", json!({"model":"oa/m","messages":msg})).await.0, 400);
+    assert_eq!(gw.seen.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn long_history_is_summarised_but_stored_whole() {
+    let gw = Gw::new().await;
+    gw.key("oa", "good").await;
+    assert_eq!(put_settings(&gw, json!({"summary":true,"summary_model":"oa/s","summary_after_tokens":500})).await, 200);
+    let mut messages = Vec::new();
+    for i in 0..20 {
+        messages.push(json!({"role": if i % 2 == 0 {"user"} else {"assistant"}, "content": format!("turn{i} {}", "word ".repeat(100))}));
+    }
+    messages.push(json!({"role":"user","content":"last"}));
+    let (s, _) = gw.call("/v1/chat/completions", "long", json!({"model":"oa/m","messages":messages})).await;
+    assert_eq!(s, 200);
+    let sent = gw.seen.lock().unwrap().last().unwrap().2.to_string();
+    assert!(sent.contains("Summary of the earlier conversation") && !sent.contains("turn0 ") && sent.contains("last"), "{sent}");
+    let stored = gw.http.get(format!("{}/admin/sessions/long", gw.url)).bearer_auth("adm").send().await.unwrap().text().await.unwrap();
+    assert!(stored.contains("turn0 "), "{stored}");
+}
+
+#[tokio::test]
+async fn settings_reject_bad_values() {
+    let gw = Gw::new().await;
+    for bad in [json!({"guard":"yes"}), json!({"semantic_threshold":0.1}), json!({"daily_usd_limit":-1.0}), json!({"strategy":"magic"})] {
+        assert_eq!(put_settings(&gw, bad.clone()).await, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn round_robin_and_auto_variants() {
+    let gw = Gw::new().await;
+    gw.key("oa", "k1").await;
+    gw.key("oa", "k2").await;
+    assert_eq!(put_settings(&gw, json!({"strategy":"round-robin"})).await, 200);
+    for _ in 0..2 {
+        assert_eq!(gw.chat("oa/m", false).await.0, 200);
+    }
+    let seen = gw.keys_seen();
+    assert_ne!(seen[0], seen[1], "{seen:?}");
+    let list = gw.http.get(format!("{}/v1/models", gw.url)).bearer_auth("k").send().await.unwrap().text().await.unwrap();
+    for name in ["auto/fast", "auto/cheap", "auto/coding", "auto/smart", "auto/offline"] {
+        assert!(list.contains(name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn semantic_cache_answers_a_reworded_question() {
+    let gw = Gw::new().await;
+    gw.key("oa", "good").await;
+    assert_eq!(put_settings(&gw, json!({"semantic_cache":true,"semantic_model":"oa/e"})).await, 200);
+    let ask = |t: &str| json!({"model":"oa/m","messages":[{"role":"user","content":t}]});
+    let chats = |gw: &Gw| gw.seen.lock().unwrap().len();
+    gw.call("/v1/chat/completions", "", ask("capital of France?")).await;
+    gw.call("/v1/chat/completions", "", ask("what is the capital of France")).await;
+    assert_eq!(chats(&gw), 1);
+    gw.call("/v1/chat/completions", "", ask("tell me a joke")).await;
+    assert_eq!(chats(&gw), 2);
+}
+
+#[tokio::test]
+async fn daily_budget_stops_requests() {
+    let gw = Gw::new().await;
+    gw.key("oa", "good").await;
+    assert_eq!(put_settings(&gw, json!({"daily_usd_limit":0.5})).await, 200);
+    assert_eq!(gw.chat("oa/m", false).await.0, 200);
+    let extra = bullproxy::db::Extra { cost: Some(0.6), ..Default::default() };
+    gw.app.db.record("oa", "m", 0, 1, 1, "ok", extra);
+    assert_eq!(gw.chat("oa/m", false).await.0, 429);
+}
+
+#[test]
+fn a_database_from_the_first_release_still_opens() {
+    let path = std::env::temp_dir().join(format!("bull-old-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("CREATE TABLE usage(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL DEFAULT (unixepoch()), provider TEXT, model TEXT, connection_id INTEGER, input_tokens INTEGER, output_tokens INTEGER, status TEXT);
+        CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
+        INSERT INTO settings VALUES(1, '{\"rtk\":false}');").unwrap();
+    drop(old);
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(db.settings().guard, "off");
+    db.record("p", "m", 0, 1, 1, "ok", bullproxy::db::Extra { cost: Some(0.25), ..Default::default() });
+    assert_eq!(db.spend_today(), (0.25, 0));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An MCP server of the `initialize` era: session id required, replies as SSE.
+fn legacy_mcp() -> Router {
+    Router::new().route("/mcp", post(|h: HeaderMap, Json(m): Json<Value>| async move {
+        let method = m["method"].as_str().unwrap_or_default();
+        if method != "initialize" && h.get("mcp-session-id").is_none_or(|v| v != "s1") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Some(id) = m.get("id") else { return StatusCode::ACCEPTED.into_response() };
+        let result = match method {
+            "initialize" => json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+            _ => json!({"content": [{"type": "text", "text": format!("{} {}", m["params"]["arguments"]["say"].as_str().unwrap_or(""), auth(&h))}]}),
+        };
+        let event = format!("event: message\ndata: {}\n\n", json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        ([("content-type", "text/event-stream"), ("mcp-session-id", "s1")], event).into_response()
+    }))
+}
+
+/// A stateless 2026-07-28 server: no `initialize`, headers required.
+fn modern_mcp() -> Router {
+    Router::new().route("/mcp", post(|h: HeaderMap, Json(m): Json<Value>| async move {
+        let method = m["method"].as_str().unwrap_or_default();
+        let ok = h.get("mcp-method").is_some_and(|v| v == method) && m["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28";
+        if !ok {
+            return (StatusCode::NOT_FOUND, Json(json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no such method"}}))).into_response();
+        }
+        let result = match method {
+            "tools/list" => json!({"tools": [{"name": "now", "inputSchema": {"type": "object"}}]}),
+            _ => json!({"content": [{"type": "text", "text": "modern"}]}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": m["id"], "result": result})).into_response()
+    }))
+}
+
+/// A stdio server in shell. Its `env` tool returns the names of its environment variables.
+const STDIO_MCP: &str = r#"while read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+case "$line" in
+*'"method":"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{}}' ;;
+*'"method":"tools/list"'*) r='{"tools":[{"name":"env","inputSchema":{"type":"object"}}]}' ;;
+*'"method":"tools/call"'*) r="{\"content\":[{\"type\":\"text\",\"text\":\"$(env | cut -d= -f1 | tr '\n' ' ')\"}]}" ;;
+*) continue ;;
+esac
+printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done"#;
+
+async fn mcp(gw: &Gw, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    gw.http.post(format!("{}/mcp", gw.url)).bearer_auth("k").json(&body).send().await.unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn mcp_merges_http_modern_and_stdio_servers() {
+    let gw = Gw::new().await;
+    let old = serve(legacy_mcp()).await;
+    let new = serve(modern_mcp()).await;
+    gw.admin("mcp", json!({"name": "old", "url": format!("{old}/mcp"), "headers": {"authorization": "Bearer upstream-secret"}})).await;
+    gw.admin("mcp", json!({"name": "new", "url": format!("{new}/mcp")})).await;
+    gw.admin("mcp", json!({"name": "sh", "command": "/bin/sh", "args": ["-c", STDIO_MCP], "env": {"ONLY_MINE": "1"}})).await;
+
+    let listed = mcp(&gw, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["new__now", "old__echo", "sh__env"]);
+
+    let said = mcp(&gw, "tools/call", json!({"name": "old__echo", "arguments": {"say": "hi"}})).await;
+    assert_eq!(said["result"]["content"][0]["text"], "hi upstream-secret");
+    assert_eq!(said["result"]["resultType"], "complete");
+    assert_eq!(mcp(&gw, "tools/call", json!({"name": "new__now"})).await["result"]["content"][0]["text"], "modern");
+
+    // The child gets the basics and its own variables, not the gateway's environment.
+    let env = mcp(&gw, "tools/call", json!({"name": "sh__env"})).await;
+    let env = env["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(env.contains("ONLY_MINE") && !env.contains("CARGO"), "{env}");
+
+    // Secrets are not shown back.
+    let admin = gw.http.get(format!("{}/admin/mcp", gw.url)).bearer_auth("adm").send().await.unwrap().text().await.unwrap();
+    assert!(!admin.contains("upstream-secret") && admin.contains("authorization"), "{admin}");
+    gw.app.mcp.close();
+}
+
+#[tokio::test]
+async fn mcp_endpoint_checks_key_origin_and_version() {
+    let gw = Gw::new().await;
+    let url = format!("{}/mcp", gw.url);
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let send = |key: &str, origin: &str, body: Value| {
+        let mut r = gw.http.post(&url).bearer_auth(key).json(&body);
+        if !origin.is_empty() {
+            r = r.header("origin", origin);
+        }
+        async move { r.send().await.unwrap() }
+    };
+    assert_eq!(send("k", "", ping.clone()).await.status(), 200);
+    assert_eq!(send("adm", "", ping.clone()).await.status(), 401);
+    assert_eq!(send("k", "http://evil.example", ping.clone()).await.status(), 403);
+    assert_eq!(send("k", "http://localhost.evil.example", ping.clone()).await.status(), 403);
+    assert_eq!(send("k", "http://localhost:3000", ping.clone()).await.status(), 200);
+    assert_eq!(gw.http.get(&url).send().await.unwrap().status(), 405);
+    assert_eq!(send("k", "", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await.status(), 202);
+
+    let meta = |v: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": v}}});
+    let discover = |v: &'static str, method: &'static str| {
+        let r = gw.http.post(&url).bearer_auth("k").header("mcp-protocol-version", v).header("mcp-method", method).json(&meta(v));
+        async move {
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, body) = discover("2026-07-28", "server/discover").await;
+    assert_eq!((status, body["result"]["supportedVersions"][0].as_str()), (200, Some("2026-07-28")));
+    assert_eq!(discover("2026-07-28", "tools/list").await.1["error"]["code"], -32020);
+    assert_eq!(discover("2099-01-01", "server/discover").await.1["error"]["code"], -32022);
+
+    let bad = gw.http.post(format!("{}/admin/mcp", gw.url)).bearer_auth("adm").json(&json!({"name": "a__b", "command": "true"})).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+    let not_admin = gw.http.post(format!("{}/admin/mcp", gw.url)).bearer_auth("k").json(&json!({"name": "x", "command": "true"})).send().await.unwrap();
+    assert_eq!(not_admin.status(), 401);
 }

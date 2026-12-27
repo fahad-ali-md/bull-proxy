@@ -588,6 +588,51 @@ function Savers() {
   );
 }
 
+const pairs = (text, sep) => Object.fromEntries(text.split('\n').filter((l) => l.includes(sep)).map((l) => [l.slice(0, l.indexOf(sep)).trim(), l.slice(l.indexOf(sep) + 1).trim()]));
+
+function Mcp() {
+  const { data, error, reload } = useData('/admin/mcp');
+  const [f, setF] = useState({ name: '', kind: 'http', url: '', headers: '', command: '', args: '', env: '' });
+  const [failed, run] = useAction(reload);
+  const field = (k) => ({ value: f[k], onChange: (e) => setF({ ...f, [k]: e.target.value }) });
+  const add = async (e) => {
+    e.preventDefault();
+    const body = f.kind === 'http' ? { name: f.name, url: f.url, headers: pairs(f.headers, ':') }
+      : { name: f.name, command: f.command, args: f.args.split('\n').filter(Boolean), env: pairs(f.env, '=') };
+    if (await run(() => call('/admin/mcp', { method: 'POST', body }))) setF({ ...f, name: '', url: '', headers: '', command: '', args: '', env: '' });
+  };
+  const path = (name) => `/admin/mcp/${encodeURIComponent(name)}`;
+  return (
+    <form className="panel" onSubmit={add}>
+      <h2>MCP gateway</h2>
+      <p className="muted">Point an MCP client at <code>{location.origin}/mcp</code> with your gateway key. Tools are named <code>server__tool</code>. Guardrails do not check MCP traffic.</p>
+      <Problem text={error || failed} />
+      {data?.map((s) => (
+        <div key={s.name} className="wide">
+          <p><strong>{s.name}</strong> <code>{s.url || [s.command, ...(s.args || [])].join(' ')}</code></p>
+          <p className={s.error ? 'problem' : 'muted'}>{!s.enabled ? 'Off' : s.error || `${s.tools.length} tools: ${s.tools.join(', ')}`}</p>
+          <div className="actions">
+            <button type="button" className="quiet" onClick={() => run(() => call(path(s.name), { method: 'PATCH', body: { enabled: !s.enabled } }))}>{s.enabled ? 'Turn off' : 'Turn on'}</button>
+            <Remove onConfirm={() => run(() => call(path(s.name), { method: 'DELETE' }))} />
+          </div>
+        </div>
+      ))}
+      <label>Short name<input {...field('name')} required /></label>
+      <label>Type<select {...field('kind')}><option value="http">Web address</option><option value="stdio">Command on this computer</option></select></label>
+      {f.kind === 'http' ? <>
+        <label>URL<input {...field('url')} placeholder="https://host/mcp" required /></label>
+        <label>Headers, one per line<textarea {...field('headers')} placeholder="Authorization: Bearer ..." /></label>
+      </> : <>
+        <p className="problem">This runs the program with your user account. Add only programs you trust.</p>
+        <label>Program<input {...field('command')} placeholder="npx" required /></label>
+        <label>Arguments, one per line<textarea {...field('args')} placeholder={'-y\n@modelcontextprotocol/server-everything'} /></label>
+        <label>Environment, one per line<textarea {...field('env')} placeholder="API_TOKEN=..." /></label>
+      </>}
+      <div className="actions"><button>Add server</button></div>
+    </form>
+  );
+}
+
 function Settings() {
   const { data, error, reload } = useData('/admin/settings');
   const [form, setForm] = useState(null);
@@ -597,6 +642,9 @@ function Settings() {
   useEffect(() => { if (data) setForm(data.settings); }, [data]);
   const set = (k, v) => { setNote(''); setForm((f) => ({ ...f, [k]: v })); };
   const number = (k, label) => <label>{label}<input type="number" min="0" value={form[k]} onChange={(e) => set(k, Number(e.target.value))} /></label>;
+  const check = (k, label) => <label className="check"><input type="checkbox" checked={form[k]} onChange={(e) => set(k, e.target.checked)} />{label}</label>;
+  const text = (k, label, placeholder) => <label>{label}<input value={form[k]} placeholder={placeholder} onChange={(e) => set(k, e.target.value)} /></label>;
+  const select = (k, label, options) => <label>{label}<select value={form[k]} onChange={(e) => set(k, e.target.value)}>{options.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select></label>;
   const submit = async (e) => {
     e.preventDefault();
     if (await run(() => call('/admin/settings', { method: 'PUT', body: form }))) setNote('Saved.');
@@ -622,7 +670,7 @@ function Settings() {
   return (
     <>
       <h1>Settings</h1>
-      <p className="lede">Limits, cache, backup.</p>
+      <p className="lede">Routing, limits, privacy, cache, backup.</p>
       <Problem text={error || failed} />
       {form && (
         <form onSubmit={submit}>
@@ -644,9 +692,40 @@ function Settings() {
               <option value="always">Always</option><option value="stream">Streaming only</option><option value="off">Off</option>
             </select></label>
           </div>
+          <div className="panel">
+            <h2>Routing</h2>
+            <p className="muted">How to order providers. Fallback still applies to every choice. Besides <code>auto</code>, clients can ask for <code>auto/fast</code>, <code>auto/cheap</code>, <code>auto/coding</code>, <code>auto/smart</code> or <code>auto/offline</code>.</p>
+            {select('strategy', 'Order', [['priority', 'Priority'], ['round-robin', 'Round robin'], ['sticky', 'Sticky'], ['weighted', 'Weighted'], ['least-busy', 'Least busy'], ['latency', 'Lowest latency'], ['cheapest', 'Cheapest']])}
+            {form.strategy === 'weighted' && text('weights', 'Weights', 'groq=3, openrouter=1')}
+            {check('auto_paid', 'Let auto routes use paid models')}
+          </div>
+          <div className="panel">
+            <h2>Daily budget</h2>
+            <p className="muted">US dollars, 0 means no budget. Spent today: ${(data.spent_today || 0).toFixed(4)}. Only OpenRouter, Kilo and Vercel publish prices here; {data.unpriced_today || 0} requests today had no known price and are not counted.</p>
+            <label>Dollars per day<input type="number" min="0" step="0.01" value={form.daily_usd_limit} onChange={(e) => set('daily_usd_limit', Number(e.target.value))} /></label>
+          </div>
+          <div className="panel">
+            <h2>Guardrails</h2>
+            <p className="muted">Checks requests, including tool results, before they are stored or sent. Replies are not filtered.</p>
+            {select('guard', 'Mode', [['off', 'Off'], ['mask', 'Mask matches'], ['block', 'Block the request']])}
+            {form.guard !== 'off' && <>{check('guard_secrets', 'API keys and private keys')}{check('guard_emails', 'Email addresses')}{check('guard_cards', 'Card numbers')}{text('guard_words', 'Your own words, comma separated', 'project-x, codename')}</>}
+          </div>
+          <div className="panel">
+            <h2>Summaries for long chats</h2>
+            <p className="muted">Older turns are sent as a summary; the last turns stay whole and stored history is untouched. Writing a summary is an extra request that costs tokens.</p>
+            {check('summary', 'On')}
+            {form.summary && <>{number('summary_after_tokens', 'Summarise past this many tokens')}{text('summary_model', 'Model for summaries', 'auto')}</>}
+          </div>
+          <div className="panel">
+            <h2>Semantic cache</h2>
+            <p className="muted">Reuses a reply for a reworded single question (no tools, no session). Each question is sent to your embeddings provider.</p>
+            {check('semantic_cache', 'On')}
+            {form.semantic_cache && <>{text('semantic_model', 'Embeddings model', 'openai/text-embedding-3-small')}<label>Similarity needed (0.8 to 1)<input type="number" min="0.8" max="1" step="0.01" value={form.semantic_threshold} onChange={(e) => set('semantic_threshold', Number(e.target.value))} /></label></>}
+          </div>
           <div className="actions"><button>Save settings</button></div>
         </form>
       )}
+      <Mcp />
       <div className="panel">
         <h2>Backup</h2>
         <p className="muted">Providers and settings. A file with keys holds them as plain text.</p>

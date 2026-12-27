@@ -1,3 +1,7 @@
+pub mod auto;
+pub mod guard;
+pub mod memory;
+pub mod mcp;
 pub mod catalog;
 mod logos;
 pub mod api;

@@ -2,7 +2,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::task::JoinSet;
-use crate::{responses, savers};
+use crate::{auto, catalog, guard, memory, responses, savers, mcp};
+use std::hash::{Hash, Hasher};
 use crate::db::{Account, Db, Extra};
 use crate::providers::{Format, Provider};
 use crate::route::{classify, Cooldowns, Verdict};
@@ -21,15 +22,16 @@ use std::time::{Duration, Instant};
 const MAX_STORED_MESSAGES: usize = 200;
 const CACHE_ENTRIES: usize = 200;
 const CACHE_ITEM_BYTES: usize = 256 * 1024;
-/// How many free models the built-in `auto` route tries.
-const AUTO_TARGETS: usize = 6;
 
 pub struct App {
     /// Upstream calls in flight, by `provider/model`. Feeds the dashboard's live map.
     live: Mutex<HashMap<String, u32>>,
+    /// Requests routed so far; drives round-robin.
+    turn: AtomicU64,
     pub db: Db,
     pub http: reqwest::Client,
     pub cooldowns: Cooldowns,
+    pub mcp: mcp::Gateway,
     /// Silence before a backup call is sent to the next key or model.
     pub hedge: Duration,
     /// Longest wait for the first event of a streaming reply.
@@ -38,6 +40,9 @@ pub struct App {
     pub saved: AtomicU64,
     /// Exact-match replies, used only when the cache setting is on.
     pub cache: Mutex<HashMap<String, (Instant, Bytes)>>,
+    /// Summaries of old turns, by hash of the turns they replace.
+    summaries: Mutex<HashMap<u64, String>>,
+    semantic: Mutex<Vec<memory::Entry<Bytes>>>,
     pub builtin: Vec<Provider>,
     pub api_key: String,
     pub admin_key: String,
@@ -51,8 +56,8 @@ impl App {
             .redirect(reqwest::redirect::Policy::none()) // never replay keys to another host
             .build()
             .expect("http client");
-        App { db, http, cooldowns: Cooldowns::default(), hedge: Duration::from_secs(5), first_event: Duration::from_secs(20), saved: AtomicU64::new(0), cache: Mutex::default(),
-            live: Mutex::default(), builtin: crate::providers::builtin(), api_key, admin_key }
+        App { db, http, cooldowns: Cooldowns::default(), mcp: Default::default(), hedge: Duration::from_secs(5), first_event: Duration::from_secs(20), saved: AtomicU64::new(0), cache: Mutex::default(), summaries: Mutex::default(), semantic: Mutex::default(),
+            live: Mutex::default(), turn: AtomicU64::new(0), builtin: crate::providers::builtin(), api_key, admin_key }
     }
 
     pub fn providers(&self) -> Vec<Provider> {
@@ -207,6 +212,8 @@ struct Record {
     started: Instant,
     fallback: bool,
     error: Option<String>,
+    /// $/token [input, output], when a budget is set and the model's price is known.
+    price: Option<[f64; 2]>,
 }
 
 impl Drop for Record {
@@ -215,7 +222,8 @@ impl Drop for Record {
         if self.status == "skip" {
             return;
         }
-        let extra = Extra { latency_ms: self.started.elapsed().as_millis() as u64, error: self.error.take(), fallback: self.fallback };
+        let cost = self.price.map(|p| p[0] * self.acc.input as f64 + p[1] * self.acc.output as f64);
+        let extra = Extra { latency_ms: self.started.elapsed().as_millis() as u64, error: self.error.take(), fallback: self.fallback, cost };
         self.app.db.record(&self.provider, &self.model, self.conn, self.acc.input, self.acc.output, self.status, extra);
         if self.status != "ok" {
             return;
@@ -272,6 +280,8 @@ struct Request {
     headers: HeaderMap,
     /// Set by the first successful attempt; a slower hedged one is thrown away.
     claimed: AtomicBool,
+    /// The pivot was changed, so the client's own body may not be sent as is.
+    rewritten: bool,
 }
 
 struct Candidate {
@@ -318,7 +328,7 @@ async fn run(app: Arc<App>, c: Arc<Candidate>, r: Arc<Request>, probe: Option<Pr
         Err((verdict, failure)) => {
             eprintln!("{} connection {} failed with {}", c.key, c.account.id, failure.status);
             app.cooldowns.fail(c.account.id, &c.key, verdict, failure.retry_after);
-            let extra = Extra { latency_ms: started.elapsed().as_millis() as u64, error: Some(failure.message.chars().take(300).collect()), fallback: c.fallback };
+            let extra = Extra { latency_ms: started.elapsed().as_millis() as u64, error: Some(failure.message.chars().take(300).collect()), fallback: c.fallback, cost: None };
             app.db.record(&c.provider.id, &c.model, c.account.id, 0, 0, "failed", extra);
         }
     }
@@ -367,7 +377,7 @@ async fn attempt(app: &Arc<App>, c: &Candidate, r: &Request) -> Result<Option<Re
     let same_format = matches!((r.client, p.format), (Client::Openai, Format::Openai) | (Client::Claude, Format::Claude));
     // With a session the merged history must be sent, so Claude-to-Claude goes through the pivot.
     let passthrough = same_format && (r.session.is_none() || r.client == Client::Openai);
-    let body = if passthrough && r.session.is_none() {
+    let body = if passthrough && r.session.is_none() && !r.rewritten {
         r.raw.clone()
     } else {
         match p.format {
@@ -400,6 +410,7 @@ async fn attempt(app: &Arc<App>, c: &Candidate, r: &Request) -> Result<Option<Re
         app: app.clone(), provider: p.id.clone(), model: model.into(), conn: account.id,
         acc: Assembler::default(), session: r.session.clone(), status: "aborted",
         started, fallback: c.fallback, error: None,
+        price: budget_price(app, p, model, &account.api_key).await,
     };
     let label = format!("{}/{model}", p.id);
     let client = r.client;
@@ -535,6 +546,115 @@ fn split_model<'a>(providers: &'a [Provider], model: &str) -> Option<(&'a Provid
     providers.iter().find(|p| p.id == id).map(|p| (p, rest.to_string()))
 }
 
+/// Marks a call the gateway makes to itself, so it is not summarised or cached again.
+const INTERNAL: &str = "x-bullproxy-internal";
+
+async fn budget_price(app: &App, p: &Provider, model: &str, key: &str) -> Option<[f64; 2]> {
+    if app.db.settings().daily_usd_limit <= 0.0 || !matches!(p.id.as_str(), "openrouter" | "kilo-gateway" | "vercel-ai-gateway") {
+        return None;
+    }
+    let entry = catalog::list(&app.http, p, key).await.into_iter().find(|e| e.id == model)?;
+    if entry.free { Some([0.0, 0.0]) } else { entry.price }
+}
+
+/// Swaps old turns for a summary. Any failure leaves the full history in place.
+async fn summarise(app: &Arc<App>, settings: &savers::Settings, pivot: &mut Value) -> bool {
+    let Some(messages) = pivot["messages"].as_array().cloned() else { return false };
+    if memory::tokens(&messages) < settings.summary_after_tokens {
+        return false;
+    }
+    let Some((start, end)) = memory::split(&messages) else { return false };
+    let old = &messages[start..end];
+    let key = memory::key(&serde_json::to_string(old).unwrap_or_default());
+    let known = app.summaries.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let summary = match known {
+        Some(text) => text,
+        None => {
+            let model = if settings.summary_model.is_empty() { "auto" } else { &settings.summary_model };
+            let ask = json!({"model": model, "stream": false, "messages": [{"role": "user", "content": memory::prompt(old)}]});
+            let Some(text) = internal_chat(app.clone(), ask).await else { return false };
+            let mut all = app.summaries.lock().unwrap_or_else(|e| e.into_inner());
+            if all.len() >= 200 {
+                all.clear();
+            }
+            all.insert(key, text.clone());
+            text
+        }
+    };
+    let mut kept = messages[..start].to_vec();
+    kept.push(json!({"role": "system", "content": format!("Summary of the earlier conversation:\n{summary}")}));
+    kept.extend_from_slice(&messages[end..]);
+    pivot["messages"] = Value::Array(kept);
+    true
+}
+
+/// Boxed because `chat` calls this, which calls `chat`.
+fn internal_chat(app: Arc<App>, body: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>> {
+    Box::pin(async move {
+        let mut headers = internal_headers(&app)?;
+        headers.insert("x-token-saver", header::HeaderValue::from_static("off"));
+        let response = chat(app, Client::Openai, headers, Bytes::from(body.to_string())).await;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.ok()?;
+        let reply: Value = serde_json::from_slice(&bytes).ok()?;
+        reply["choices"][0]["message"]["content"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
+    })
+}
+
+fn internal_headers(app: &App) -> Option<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, header::HeaderValue::from_str(&format!("Bearer {}", app.api_key)).ok()?);
+    headers.insert(INTERNAL, header::HeaderValue::from_static("1"));
+    Some(headers)
+}
+
+async fn embed(app: &Arc<App>, model: &str, text: &str) -> Option<Vec<f32>> {
+    let response = embeddings(State(app.clone()), internal_headers(app)?, Json(json!({"model": model, "input": text}))).await;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22).await.ok()?;
+    let reply: Value = serde_json::from_slice(&bytes).ok()?;
+    let vector: Vec<f32> = reply["data"][0]["embedding"].as_array()?.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect();
+    (!vector.is_empty()).then_some(vector)
+}
+
+fn semantic_get(app: &App, scope: u64, vector: &[f32], settings: &savers::Settings) -> Option<Bytes> {
+    let ttl = Duration::from_secs(settings.cache_ttl_secs);
+    let mut all = app.semantic.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|e| e.at.elapsed() < ttl);
+    all.iter()
+        .filter(|e| e.scope == scope)
+        .map(|e| (memory::similarity(&e.vector, vector), e))
+        .filter(|(score, _)| *score >= settings.semantic_threshold as f32)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, e)| e.body.clone())
+}
+
+/// Puts a successful reply into the caches that are on.
+async fn remember(app: &App, settings: &savers::Settings, key: Option<String>, semantic: Option<(u64, Vec<f32>)>, response: Response) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 24).await else {
+        return error(Client::Openai, StatusCode::BAD_GATEWAY, "could not read the reply");
+    };
+    if let Some((scope, vector)) = semantic {
+        if bytes.len() <= CACHE_ITEM_BYTES {
+            let mut all = app.semantic.lock().unwrap_or_else(|e| e.into_inner());
+            memory::put(&mut all, memory::Entry { scope, vector, at: Instant::now(), body: bytes.clone() });
+        }
+    }
+    let response = Response::from_parts(parts, axum::body::Body::from(bytes));
+    match key {
+        Some(key) => cache_put(app, key, response, settings.cache_ttl_secs).await,
+        None => response,
+    }
+}
+
 async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) -> Response {
     if !authorized(&headers, &app.api_key) {
         return error(client, StatusCode::UNAUTHORIZED, "invalid gateway key");
@@ -549,6 +669,13 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
         return error(client, StatusCode::BAD_REQUEST, "`messages` is required");
     }
     let stream = raw["stream"] == true;
+    let settings = app.db.settings();
+    let internal = headers.contains_key(INTERNAL);
+    let mut raw = raw;
+    let found = guard::apply(&settings, &mut raw);
+    if settings.guard == "block" && !found.is_empty() {
+        return error(client, StatusCode::BAD_REQUEST, &format!("blocked by guardrails: {}", found.join(", ")));
+    }
     let mut pivot = match client {
         Client::Openai => raw.clone(),
         Client::Claude => translate::claude_request_to_openai(&raw),
@@ -564,12 +691,18 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
         },
         None => None,
     };
+    // A stored session can hold text from before guardrails were on.
+    if session.is_some() {
+        guard::apply(&settings, &mut pivot);
+    }
+    let mut rewritten = false;
+    if settings.summary && !internal {
+        rewritten = summarise(&app, &settings, &mut pivot).await;
+    }
     // Savers run once, after the session copy is taken, so stored history stays original
     // and every fallback or hedged call sends the same body.
     let off = ["x-token-saver", "x-9router-token-saver"].iter()
         .any(|h| headers.get(*h).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("off")));
-    let mut raw = raw;
-    let settings = app.db.settings();
     if !off {
         // Responses requests are always sent from the pivot, so only the pivot is compressed.
         let (shape, saved) = match client {
@@ -586,11 +719,11 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
         }
         savers::inject(&settings, savers::Shape::Openai, &mut pivot);
     }
-    let request = Arc::new(Request { client, raw, pivot, stream, session, headers, claimed: AtomicBool::new(false) });
+    let request = Arc::new(Request { client, raw, pivot, stream, session, headers, claimed: AtomicBool::new(false), rewritten });
 
     let targets = match app.db.combo(&model) {
         Ok(Some(models)) => models,
-        Ok(None) if model == "auto" => auto_targets(&app).await,
+        Ok(None) if auto::NAMES.contains(&model.as_str()) => auto::targets(&app, &model, &settings).await,
         Ok(None) => vec![model.clone()],
         Err(e) => return error(client, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
@@ -605,6 +738,20 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
     }
     if let Some(res) = over_limit(&app, &settings, client) {
         return res;
+    }
+
+    let mut semantic = None;
+    if settings.semantic_cache && !internal && !request.stream && request.session.is_none() {
+        let name = match client { Client::Openai => "openai", Client::Claude => "claude", Client::Responses => "responses" };
+        if let Some((scope, text)) = memory::question(name, &request.raw) {
+            if let Some(vector) = embed(&app, &settings.semantic_model, &text).await {
+                if let Some(body) = semantic_get(&app, scope, &vector, &settings) {
+                    app.db.record("cache", &model, 0, 0, 0, "cached", Extra::default());
+                    return ([(header::CONTENT_TYPE, "application/json"), (header::HeaderName::from_static("x-cache"), "semantic")], body).into_response();
+                }
+                semantic = Some((scope, vector));
+            }
+        }
     }
 
     let providers = app.providers();
@@ -628,10 +775,12 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
         }
         let key = format!("{}/{name}", p.id);
         for account in accounts {
-            let fallback = !candidates.is_empty();
-            candidates.push(Arc::new(Candidate { target: index, provider: p.clone(), model: name.clone(), account, key: key.clone(), fallback }));
+            candidates.push(Candidate { target: index, provider: p.clone(), model: name.clone(), account, key: key.clone(), fallback: false });
         }
     }
+    // These two variants already have their own order.
+    let strategy = if matches!(model.as_str(), "auto/fast" | "auto/cheap") { "priority" } else { settings.strategy.as_str() };
+    let candidates = arrange(&app, strategy, &settings.weights, candidates, &request).await;
 
     // Priority order, plus one backup call if the first is slow. Dropping `running`
     // (the client went away) cancels the calls.
@@ -653,10 +802,10 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
                 match done {
                     Ok((_, Ok(Some(response)))) => {
                         running.detach_all();
-                        return match cache_key {
-                            Some(key) => cache_put(&app, key, response, settings.cache_ttl_secs).await,
-                            None => response,
-                        };
+                        if cache_key.is_none() && semantic.is_none() {
+                            return response;
+                        }
+                        return remember(&app, &settings, cache_key, semantic.take(), response).await;
                     }
                     Ok((_, Ok(None))) => continue,
                     Ok((c, Err((verdict, failure)))) => {
@@ -688,8 +837,52 @@ async fn chat(app: Arc<App>, client: Client, headers: HeaderMap, body: Bytes) ->
     }
 }
 
+/// Puts the candidates in the order the routing strategy wants.
+async fn arrange(app: &App, strategy: &str, weights: &str, candidates: Vec<Candidate>, request: &Request) -> Vec<Arc<Candidate>> {
+    let latencies = if strategy == "latency" { app.db.latencies().unwrap_or_default() } else { HashMap::new() };
+    let mut seen = Vec::with_capacity(candidates.len());
+    for c in &candidates {
+        let price = if strategy == "cheapest" {
+            catalog::list(&app.http, &c.provider, &c.account.api_key).await.iter().find(|m| m.id == c.model).and_then(auto::price_of)
+        } else {
+            None
+        };
+        let busy = app.live.lock().unwrap_or_else(|e| e.into_inner()).get(&c.key).copied().unwrap_or(0);
+        seen.push(auto::Seen { provider: c.provider.id.clone(), busy, latency_ms: latencies.get(&c.key).copied().unwrap_or(0), price });
+    }
+    let turn = app.turn.fetch_add(1, Ordering::Relaxed);
+    // A conversation is known by its session id, or else by how it starts.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match &request.session {
+        Some((id, _)) => id.hash(&mut hasher),
+        None => request.pivot["messages"].as_array().and_then(|m| m.iter().find(|m| m["role"] == "user")).map(|m| m["content"].to_string()).hash(&mut hasher),
+    }
+    let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
+    auto::order(strategy, &seen, turn, hasher.finish(), weights)
+        .into_iter()
+        .filter_map(|i| slots[i].take())
+        .enumerate()
+        .map(|(n, mut c)| {
+            c.fallback = n > 0;
+            Arc::new(c)
+        })
+        .collect()
+}
+
+/// A 429 that says to come back after midnight UTC.
+fn limited(client: Client, message: &str) -> Response {
+    let mut res = error(client, StatusCode::TOO_MANY_REQUESTS, message);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    res.headers_mut().insert(header::RETRY_AFTER, (86_400 - now % 86_400).into());
+    res
+}
+
 fn over_limit(app: &App, settings: &savers::Settings, client: Client) -> Option<Response> {
     let (requests, tokens) = (settings.daily_request_limit, settings.daily_token_limit);
+    let budget = settings.daily_usd_limit;
+    if budget > 0.0 && app.db.spend_today().0 >= budget {
+        return Some(limited(client, "daily budget spent (set on the Settings page)"));
+    }
     if requests == 0 && tokens == 0 {
         return None;
     }
@@ -697,10 +890,7 @@ fn over_limit(app: &App, settings: &savers::Settings, client: Client) -> Option<
     if (requests == 0 || used_requests < requests) && (tokens == 0 || used_tokens < tokens) {
         return None;
     }
-    let mut res = error(client, StatusCode::TOO_MANY_REQUESTS, "daily limit reached (set on the Settings page)");
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    res.headers_mut().insert(header::RETRY_AFTER, (86_400 - now % 86_400).into());
-    Some(res)
+    Some(limited(client, "daily limit reached (set on the Settings page)"))
 }
 
 fn cache_get(app: &App, key: &str, ttl: u64) -> Option<Bytes> {
@@ -724,25 +914,6 @@ async fn cache_put(app: &App, key: String, response: Response, ttl: u64) -> Resp
         cache.insert(key, (Instant::now(), bytes.clone()));
     }
     Response::from_parts(parts, Body::from(bytes))
-}
-
-/// The `auto` route: one ready free model per provider, saved keys first.
-async fn auto_targets(app: &App) -> Vec<String> {
-    let providers = app.providers();
-    let mut usable: Vec<(bool, &Provider, String)> = providers.iter().filter_map(|p| {
-        let key = app.db.accounts(&p.id).ok().and_then(|a| a.into_iter().next()).map(|a| a.api_key);
-        (key.is_some() || p.no_auth).then(|| (key.is_none(), p, key.unwrap_or_default()))
-    }).collect();
-    usable.sort_by_key(|(keyless, ..)| *keyless);
-    let lists = usable.iter().map(|(keyless, p, key)| async move {
-        let models = crate::catalog::list(&app.http, p, key).await;
-        let pick = models.iter().filter(|m| m.free).find(|m| m.id == "kilo-auto/free" || m.id == "openrouter/free")
-            .or_else(|| models.iter().find(|m| m.free))
-            // A local Ollama has no free flag but costs nothing.
-            .or_else(|| (*keyless && p.id == "ollama").then(|| models.first()).flatten());
-        pick.map(|m| format!("{}/{}", p.id, m.id))
-    });
-    futures_util::future::join_all(lists).await.into_iter().flatten().take(AUTO_TARGETS).collect()
 }
 
 async fn responses_api(State(app): St, headers: HeaderMap, body: Bytes) -> Response {
@@ -872,6 +1043,11 @@ async fn claude_messages(State(app): St, headers: HeaderMap, body: Bytes) -> Res
 }
 
 async fn embeddings(State(app): St, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
+    let settings = app.db.settings();
+    let found = guard::apply(&settings, &mut body);
+    if settings.guard == "block" && !found.is_empty() {
+        return error(Client::Openai, StatusCode::BAD_REQUEST, &format!("blocked by guardrails: {}", found.join(", ")));
+    }
     let c = Client::Openai;
     if !authorized(&headers, &app.api_key) {
         return error(c, StatusCode::UNAUTHORIZED, "invalid gateway key");
@@ -939,7 +1115,7 @@ async fn models(State(app): St, headers: HeaderMap) -> Response {
     let mut data: Vec<Value> = app.db.combos().unwrap_or_default().into_iter()
         .map(|(name, _)| json!({"id": name, "object": "model", "owned_by": "combo"}))
         .collect();
-    data.push(json!({"id": "auto", "object": "model", "owned_by": "combo"}));
+    data.extend(auto::NAMES.iter().map(|id| json!({"id": id, "object": "model", "owned_by": "combo"})));
     for m in catalog(&app).await.into_iter().filter(|m| m.ready) {
         data.push(json!({"id": m.id, "object": "model", "owned_by": m.provider}));
     }
@@ -1041,6 +1217,127 @@ async fn put_combo(State(app): St, Json(b): Json<Value>) -> Response {
     done(app.db.put_combo(name, &models).map(|_| json!({"name": name})))
 }
 
+// ---------- MCP ----------
+
+/// Header and environment values are secrets: only their names are shown.
+async fn list_mcp(State(app): St) -> Response {
+    let servers = match app.db.mcp_servers() {
+        Ok(s) => s,
+        Err(e) => return error(Client::Openai, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let rows = servers.iter().map(|(name, c, enabled)| {
+        let app = &app;
+        async move {
+            let mut row = json!({"name": name, "enabled": enabled, "url": c.url.split('?').next(), "command": c.command, "args": c.args,
+                "header_names": c.headers.keys().collect::<Vec<_>>(), "env_names": c.env.keys().collect::<Vec<_>>()});
+            if *enabled {
+                match app.mcp.tools(&app.http, name, c).await {
+                    Ok(t) => row["tools"] = t.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().into(),
+                    Err(e) => row["error"] = e.message.into(),
+                }
+            }
+            row
+        }
+    });
+    Json(futures_util::future::join_all(rows).await).into_response()
+}
+
+/// Admin key only: a `command` runs a program on this machine.
+async fn put_mcp(State(app): St, Json(mut b): Json<Value>) -> Response {
+    let name = b.as_object_mut().and_then(|o| o.remove("name")).and_then(|n| n.as_str().map(String::from)).unwrap_or_default();
+    let Ok(config) = serde_json::from_value::<mcp::Config>(b) else {
+        return bad("expected name and url, headers, or command, args, env");
+    };
+    if !mcp::valid_name(&name) {
+        return bad("name: letters, digits, - and single _ (no __)");
+    }
+    if let Err(e) = config.check() {
+        return bad(e);
+    }
+    app.mcp.forget(&name);
+    done(app.db.put_mcp(&name, &config).map(|_| json!({"name": name})))
+}
+
+/// A browser page from another site must not reach the tools through this machine.
+fn local_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else { return true };
+    let host = origin.to_str().ok().and_then(|o| o.split_once("://")).map(|(_, h)| h).unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+async fn mcp_endpoint(State(app): St, headers: HeaderMap, body: Bytes) -> Response {
+    fn reply(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
+        (status, Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))).into_response()
+    }
+    if !local_origin(&headers) {
+        return reply(StatusCode::FORBIDDEN, &Value::Null, -32600, "origin not allowed");
+    }
+    if !authorized(&headers, &app.api_key) {
+        return reply(StatusCode::UNAUTHORIZED, &Value::Null, -32600, "invalid gateway key");
+    }
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return reply(StatusCode::BAD_REQUEST, &Value::Null, -32700, "not JSON");
+    };
+    let Some(method) = message["method"].as_str() else {
+        return reply(StatusCode::BAD_REQUEST, &message["id"], -32600, "expected one request or notification");
+    };
+    let Some(id) = message.get("id") else { return StatusCode::ACCEPTED.into_response() };
+    let params = &message["params"];
+    let header_text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    // 2026-07-28 names the version in `_meta`, and repeats it and the method in headers.
+    let stated = params["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
+    let modern = stated.is_some() || header_text("mcp-protocol-version") == Some(mcp::MODERN);
+    if modern {
+        if stated.is_some_and(|v| v != mcp::MODERN) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32022, "message": "unsupported protocol version",
+                "data": {"supported": mcp::VERSIONS, "requested": stated}}}))).into_response();
+        }
+        let name_ok = method != "tools/call" || header_text("mcp-name") == params["name"].as_str();
+        if header_text("mcp-protocol-version") != stated || header_text("mcp-method") != Some(method) || !name_ok {
+            return reply(StatusCode::BAD_REQUEST, id, -32020, "headers do not match the request body");
+        }
+    }
+    let servers = || app.db.mcp_servers().unwrap_or_default().into_iter().filter(|s| s.2);
+    let result = match method {
+        "initialize" => {
+            let asked = params["protocolVersion"].as_str().unwrap_or_default();
+            let version = mcp::VERSIONS[1..].iter().find(|v| **v == asked).unwrap_or(&mcp::VERSIONS[1]);
+            json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "bullproxy", "version": env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "server/discover" => json!({"supportedVersions": mcp::VERSIONS, "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private"}),
+        "tools/list" => {
+            let all: Vec<_> = servers().collect();
+            // A server that fails is left out; the dashboard shows why.
+            let lists = futures_util::future::join_all(all.iter().map(|(name, config, _)| app.mcp.tools(&app.http, name, config))).await;
+            let tools: Vec<Value> = all.iter().zip(lists).flat_map(|((server, _, _), list)| {
+                list.unwrap_or_default().into_iter().filter_map(move |mut tool| {
+                    let name = format!("{server}__{}", tool["name"].as_str()?);
+                    tool["name"] = name.into();
+                    Some(tool)
+                })
+            }).collect();
+            json!({"tools": tools, "ttlMs": 0, "cacheScope": "private"})
+        }
+        "tools/call" => {
+            let full = params["name"].as_str().unwrap_or_default();
+            let Some((server, tool)) = full.split_once("__") else { return reply(StatusCode::OK, id, -32602, "unknown tool") };
+            let Some((name, config, _)) = servers().find(|s| s.0 == server) else { return reply(StatusCode::OK, id, -32602, "unknown tool") };
+            let call = json!({"name": tool, "arguments": params.get("arguments").cloned().unwrap_or_else(|| json!({}))});
+            match app.mcp.request(&app.http, &name, &config, "tools/call", call).await {
+                Ok(result) => result,
+                Err(e) => return reply(StatusCode::OK, id, e.code, &format!("{server}: {}", e.message)),
+            }
+        }
+        _ => return reply(if modern { StatusCode::NOT_FOUND } else { StatusCode::OK }, id, -32601, "method not found"),
+    };
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": mcp::complete(result)})).into_response()
+}
+
 /// Dashboard files are compiled into the binary.
 fn asset(kind: &'static str, body: &'static str) -> Response {
     let csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
@@ -1068,12 +1365,26 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sessions/{id}", get(|State(a): St, Path(id): Path<String>| async move { done(a.db.session(&id)) })
             .delete(|State(a): St, Path(id): Path<String>| async move { found(a.db.delete_session(&id)) }))
         .route("/settings", get(|State(a): St| async move {
-            Json(json!({"settings": a.db.settings(), "bytes_saved": a.saved.load(Ordering::Relaxed)}))
+            Json({
+            let (spent, unpriced) = a.db.spend_today();
+            json!({"settings": a.db.settings(), "bytes_saved": a.saved.load(Ordering::Relaxed), "spent_today": spent, "unpriced_today": unpriced})
+        })
         }).put(|State(a): St, Json(s): Json<savers::Settings>| async move {
             match s.check() {
                 Ok(()) => done(a.db.put_settings(&s).map(|_| s)),
                 Err(e) => bad(e),
             }
+        }))
+        .route("/mcp", get(list_mcp).post(put_mcp))
+        .route("/mcp/{name}", patch(|State(a): St, Path(n): Path<String>, Json(b): Json<Value>| async move {
+            let Some(enabled) = b["enabled"].as_bool() else { return bad("`enabled` is required") };
+            if !enabled {
+                a.mcp.forget(&n);
+            }
+            found(a.db.enable_mcp(&n, enabled))
+        }).delete(|State(a): St, Path(n): Path<String>| async move {
+            a.mcp.forget(&n);
+            found(a.db.delete_mcp(&n))
         }))
         .route("/catalog", get(admin_catalog))
         .route("/usage", get(|State(a): St| async move { done(a.db.usage_summary()) }))
@@ -1096,6 +1407,7 @@ pub fn router(app: Arc<App>) -> Router {
         }))
         .route("/logo.svg", get(|| async { asset("image/svg+xml", include_str!("../web/logo.svg")) }))
         .route("/health", get(|| async { Json(json!({"ok": true})) }))
+        .route("/mcp", post(mcp_endpoint))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/messages", post(claude_messages))
